@@ -1,0 +1,9 @@
+[Unit]
+Description=Bruno Server
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/bruno_server
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,136 @@
+#! /usr/bin/env python3
+
+import asyncio
+import dotenv
+import json
+import logging
+import os
+from typing import Any
+
+import zmq
+import zmq.asyncio
+
+import bruno_plugins  # noqa: F401 - ensure plugins are imported and registered
+from bruno_plugins.base import StreamWriter, get_commands, invoke_command
+from constants import SERVER_CLI_SOCK
+
+# Load environment variables
+script_dir = os.path.dirname(os.path.abspath(__file__))
+dotenv.load_dotenv(os.path.join(script_dir, ".env"))
+dotenv.load_dotenv("/etc/bruno.env")
+dotenv.load_dotenv()
+
+ctx = zmq.asyncio.Context()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("bruno")
+
+commands = get_commands()
+
+
+async def process_command(msg: Any, writer: StreamWriter) -> dict[str, Any]:
+    cmd_str: str = msg.get("cmd", "").strip()
+    if not cmd_str:
+        return {"error": "Empty command"}
+
+    parts = cmd_str.split()
+    cmd_name = parts[0]
+
+    if cmd_name in ("help", "list-commands"):
+        all_cmds = sorted(list(commands.keys()) + ["help", "clear", "exit", "quit"])
+        return {
+            "output": "Available commands:\n  " + "\n  ".join(all_cmds),
+            "commands": list(commands.keys()),
+        }
+
+    if cmd_name in commands:
+        try:
+            result = await invoke_command(cmd_name, cmd_str, writer)
+            return {"output": result}
+        except Exception as e:
+            logger.exception(f"Error executing command '{cmd_name}'")
+            return {"error": f"Execution error: {e}"}
+
+    return {"error": f"Command not found: '{cmd_name}'. Type 'help' for available commands."}
+
+
+async def start_cli_listener():
+    sock = ctx.socket(zmq.ROUTER)
+    sock.setsockopt(zmq.SNDTIMEO, 2000)
+    with sock.bind(SERVER_CLI_SOCK):
+        if SERVER_CLI_SOCK.startswith("ipc://"):
+            socket_path = SERVER_CLI_SOCK[len("ipc://"):]
+            if os.path.exists(socket_path):
+                try:
+                    os.chmod(socket_path, 0o666)
+                except Exception as e:
+                    logger.warning(f"Could not chmod socket {socket_path}: {e}")
+
+        logger.info(f"Bruno Server listening for commands at {SERVER_CLI_SOCK}")
+        try:
+            while True:
+                frames = await sock.recv_multipart()
+                if len(frames) == 3:
+                    identity, delimiter, payload = frames
+                elif len(frames) == 2:
+                    identity, payload = frames
+                    delimiter = b""
+                else:
+                    continue
+
+                try:
+                    msg = json.loads(payload.decode("utf-8"))
+                except Exception as e:
+                    logger.error(f"Failed to decode message: {e}")
+                    continue
+
+                logger.info(f"Received request: {json.dumps(msg)}")
+
+                # Define StreamWriter callback to send stream frames to this client
+                async def stream_callback(text: str):
+                    try:
+                        stream_frame = json.dumps(
+                            {"type": "stream", "data": text}
+                        ).encode("utf-8")
+                        await sock.send_multipart([identity, delimiter, stream_frame])
+                    except Exception as err:
+                        logger.warning(f"Failed to send stream chunk: {err}")
+
+                writer = StreamWriter(stream_callback)
+
+                reply = await process_command(msg, writer)
+
+                # Send final completion response
+                if "error" in reply:
+                    final_payload: dict[str, Any] = {
+                        "type": "error",
+                        "error": reply["error"],
+                    }
+                else:
+                    final_payload = {
+                        "type": "done",
+                        "output": reply.get("output"),
+                    }
+                    if "commands" in reply:
+                        final_payload["commands"] = reply["commands"]
+
+                final_frame = json.dumps(final_payload).encode("utf-8")
+                await sock.send_multipart([identity, delimiter, final_frame])
+
+        except asyncio.CancelledError:
+            pass
+
+
+async def main():
+    logger.info(f"Loaded {len(commands)} commands: {', '.join(commands.keys())}")
+    task = asyncio.create_task(start_cli_listener())
+    await task
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Bye Bye!")
+
+

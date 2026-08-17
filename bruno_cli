@@ -1,0 +1,202 @@
+#! /usr/bin/env python3
+
+import asyncio
+import atexit
+import json
+import logging
+import os
+import readline
+from typing import Any
+
+import zmq
+import zmq.asyncio
+
+from constants import SERVER_CLI_SOCK
+
+ctx = zmq.asyncio.Context()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("bruno")
+
+CONNECT_TIMEOUT_MS = 2000
+SEND_TIMEOUT_MS = 3000
+RECV_TIMEOUT_MS = 40000
+MAX_RECONNECT_RETRIES = 3
+RECONNECT_DELAY_SEC = 1.5
+
+HISTORY_FILE = os.path.expanduser("~/.bruno_history")
+MAX_HISTORY_LENGTH = 1000
+
+DEFAULT_COMMANDS = [
+    "vpn-connect",
+    "vpn-disconnect",
+    "vpn-status",
+    "help",
+    "clear",
+    "exit",
+    "quit",
+]
+
+
+class BrunoCompleter:
+    def __init__(self, commands: list[str]):
+        self.commands = set(commands)
+
+    def add_commands(self, cmds: list[str]):
+        self.commands.update(cmds)
+
+    def complete(self, text: str, state: int) -> str | None:
+        matches = [cmd for cmd in sorted(self.commands) if cmd.startswith(text)]
+        if state < len(matches):
+            return matches[state]
+        return None
+
+
+def setup_readline() -> BrunoCompleter:
+    completer = BrunoCompleter(DEFAULT_COMMANDS)
+    readline.set_completer(completer.complete)
+    readline.set_completer_delims(" \t\n`~!@#$%^&*()=+[{]}\\|;:'\",<>/?")
+
+    # Bind tab for completion across platforms (GNU readline / libedit)
+    if readline.__doc__ and "libedit" in readline.__doc__:
+        readline.parse_and_bind("bind ^I rl_complete")
+    else:
+        readline.parse_and_bind("tab: complete")
+
+    # Load command history
+    readline.set_history_length(MAX_HISTORY_LENGTH)
+    if os.path.exists(HISTORY_FILE):
+        try:
+            readline.read_history_file(HISTORY_FILE)
+        except Exception:
+            pass
+
+    def save_history():
+        try:
+            readline.write_history_file(HISTORY_FILE)
+        except Exception:
+            pass
+
+    atexit.register(save_history)
+    return completer
+
+
+def create_client_socket() -> zmq.asyncio.Socket:
+    sock: zmq.asyncio.Socket = ctx.socket(zmq.DEALER)
+    sock.setsockopt(zmq.LINGER, 0)
+    sock.setsockopt(zmq.CONNECT_TIMEOUT, CONNECT_TIMEOUT_MS)
+    sock.setsockopt(zmq.SNDTIMEO, SEND_TIMEOUT_MS)
+    sock.setsockopt(zmq.RCVTIMEO, RECV_TIMEOUT_MS)
+    sock.connect(SERVER_CLI_SOCK)
+    return sock
+
+
+async def execute_command_with_reconnect(
+    cmd: str, sock: zmq.asyncio.Socket, completer: BrunoCompleter
+) -> tuple[dict[str, Any] | None, zmq.asyncio.Socket]:
+    """Sends a command, streams live output, and handles reconnection if server restarted."""
+    payload = json.dumps({"cmd": cmd}).encode("utf-8")
+
+    async def send_and_stream(s: zmq.asyncio.Socket) -> dict[str, Any]:
+        await s.send_multipart([b"", payload])
+        final_response: dict[str, Any] = {}
+
+        while True:
+            frames = await s.recv_multipart()
+            msg_data = json.loads(frames[-1].decode("utf-8"))
+            msg_type = msg_data.get("type", "done")
+
+            if msg_type == "stream":
+                chunk = msg_data.get("data", "")
+                print(chunk, end="" if chunk.endswith("\n") else "\n", flush=True)
+            elif msg_type == "done":
+                final_response = msg_data
+                break
+            elif msg_type == "error":
+                final_response = msg_data
+                break
+
+        return final_response
+
+    # 1. Attempt to send and stream on the current socket
+    try:
+        out = await send_and_stream(sock)
+        return out, sock
+    except (zmq.error.Again, zmq.error.ZMQError) as e:
+        print(
+            f"\n[WARN] Server not responding ({type(e).__name__}). Server may have been restarted or stopped."
+        )
+
+    # 2. Reconnection retry loop
+    for attempt in range(1, MAX_RECONNECT_RETRIES + 1):
+        print(
+            f"[INFO] Attempting to reconnect to Bruno Server (attempt {attempt}/{MAX_RECONNECT_RETRIES})..."
+        )
+        sock.close(linger=0)
+        await asyncio.sleep(RECONNECT_DELAY_SEC)
+        sock = create_client_socket()
+
+        try:
+            out = await send_and_stream(sock)
+            print("[INFO] Reconnected to Bruno Server successfully!")
+            return out, sock
+        except (zmq.error.Again, zmq.error.ZMQError):
+            continue
+
+    print(
+        "[ERROR] Could not connect to Bruno Server. Please ensure 'sudo ./bruno_server' is running."
+    )
+    sock.close(linger=0)
+    sock = create_client_socket()
+    return None, sock
+
+
+async def start_cli_client():
+    completer = setup_readline()
+    sock = create_client_socket()
+    logger.info(f"Connected to Bruno Server at {SERVER_CLI_SOCK}")
+
+    while True:
+        try:
+            cmd = await asyncio.to_thread(input, "bruno > ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nBye Bye!")
+            break
+
+        cmd = cmd.strip()
+        if not cmd:
+            continue
+
+        if cmd in ("exit", "quit"):
+            print("Bye Bye!")
+            break
+
+        if cmd == "clear":
+            print("\033[H\033[2J", end="", flush=True)
+            continue
+
+        out, sock = await execute_command_with_reconnect(cmd, sock, completer)
+        if out is not None:
+            if isinstance(out, dict) and "commands" in out:
+                completer.add_commands(out["commands"])
+            if isinstance(out, dict):
+                if out.get("type") == "error":
+                    print(f"[ERROR] {out.get('error')}")
+                elif out.get("output"):
+                    print(out.get("output"))
+
+    sock.close(linger=0)
+
+
+async def main():
+    await start_cli_client()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("Bye Bye!")
+
+
+
